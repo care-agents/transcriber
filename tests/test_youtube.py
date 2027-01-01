@@ -1,6 +1,6 @@
 import pytest
 
-from transcriber.types import Word
+from transcriber.types import Video, Word
 from transcriber.youtube import parse_captions, pick_captions, video_id
 
 VIDEO_ID = "dQw4w9WgXcQ"
@@ -359,3 +359,192 @@ def test_parse_captions_tag_only_segment_does_not_truncate_previous():
 def test_parse_captions_no_events():
     assert parse_captions({}) == []
     assert parse_captions({"events": []}) == []
+
+
+def _fake_yt_dlp(
+    monkeypatch,
+    info=None,
+    downloaded=None,
+    caption_data=None,
+    urlopen_error=None,
+    download_error=None,
+):
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    log = {"options": None, "calls": [], "urls": []}
+
+    class DownloadError(Exception):
+        pass
+
+    class Response:
+        def read(self):
+            if urlopen_error is not None:
+                raise urlopen_error
+            return json.dumps(caption_data or {}).encode()
+
+    class YoutubeDL:
+        def __init__(self, options):
+            log["options"] = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, link, download):
+            log["calls"].append((link, download))
+            if download_error is not None:
+                raise DownloadError(download_error)
+            if download:
+                if downloaded is not None:
+                    return downloaded
+                return {
+                    **(info or {}),
+                    "requested_downloads": [{"filepath": "/tmp/x.mp4"}],
+                }
+            return info or {}
+
+        def urlopen(self, url):
+            log["urls"].append(url)
+            return Response()
+
+    module = SimpleNamespace(
+        YoutubeDL=YoutubeDL,
+        utils=SimpleNamespace(DownloadError=DownloadError),
+    )
+    monkeypatch.setitem(sys.modules, "yt_dlp", module)
+    return log
+
+
+def test_fetch_downloads_video_with_details_and_captions(monkeypatch, tmp_path):
+    from transcriber.youtube import fetch
+
+    caption_url = "https://example.test/captions"
+    info = {
+        "title": "A talk",
+        "channel": "Someone",
+        "description": "About things",
+        "subtitles": {"en": [{"ext": "json3", "url": caption_url}]},
+        "language": "en",
+    }
+    downloaded = {
+        **info,
+        "requested_downloads": [{"filepath": str(tmp_path / "abc.mp4")}],
+    }
+    log = _fake_yt_dlp(
+        monkeypatch,
+        info=info,
+        downloaded=downloaded,
+        caption_data={
+            "events": [
+                {
+                    "tStartMs": 0,
+                    "dDurationMs": 1000,
+                    "segs": [{"utf8": "hi"}],
+                }
+            ]
+        },
+    )
+
+    video = fetch("https://youtu.be/abc", tmp_path, automatic=False)
+
+    assert video == Video(
+        link="https://youtu.be/abc",
+        title="A talk",
+        channel="Someone",
+        description="About things",
+        path=tmp_path / "abc.mp4",
+        captions=(Word(0.0, 1.0, "hi"),),
+    )
+    assert log["options"]["outtmpl"] == str(tmp_path / "%(id)s.%(ext)s")
+    assert log["options"]["merge_output_format"] == "mp4"
+    assert log["options"]["noplaylist"] is True
+    assert log["options"]["quiet"] is True
+    assert log["options"]["noprogress"] is True
+    assert "writeautomaticsub" not in log["options"]
+    assert "writesubtitles" not in log["options"]
+    assert "mp4" in log["options"]["format"]
+    assert "height<=360" in log["options"]["format"]
+    assert log["urls"] == [caption_url]
+    assert log["calls"] == [
+        ("https://youtu.be/abc", False),
+        ("https://youtu.be/abc", True),
+    ]
+
+
+@pytest.mark.parametrize("status", ["is_live", "is_upcoming", "post_live"])
+def test_fetch_refuses_live_videos_before_downloading(monkeypatch, tmp_path, status):
+    from transcriber.types import TranscriberError
+    from transcriber.youtube import fetch
+
+    log = _fake_yt_dlp(monkeypatch, info={"live_status": status})
+    with pytest.raises(TranscriberError, match="live"):
+        fetch("https://youtu.be/abc", tmp_path)
+    assert log["calls"] == [("https://youtu.be/abc", False)]
+
+
+def test_fetch_warns_and_uses_no_captions_when_reading_fails(monkeypatch, tmp_path, capsys):
+    from transcriber.youtube import fetch
+
+    info = {
+        "title": "T",
+        "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://example.test/c"}]},
+    }
+    _fake_yt_dlp(monkeypatch, info=info, urlopen_error=OSError("no network"))
+
+    video = fetch("https://youtu.be/abc", tmp_path)
+
+    assert video.captions is None
+    assert capsys.readouterr().err
+
+
+def test_fetch_warns_and_uses_no_captions_when_empty(monkeypatch, tmp_path, capsys):
+    from transcriber.youtube import fetch
+
+    info = {
+        "title": "T",
+        "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://example.test/c"}]},
+    }
+    _fake_yt_dlp(monkeypatch, info=info, caption_data={"events": []})
+
+    video = fetch("https://youtu.be/abc", tmp_path)
+
+    assert video.captions is None
+    assert capsys.readouterr().err
+
+
+def test_fetch_missing_details_are_empty_strings(monkeypatch, tmp_path):
+    from transcriber.youtube import fetch
+
+    _fake_yt_dlp(monkeypatch, info={"title": None})
+
+    video = fetch("https://youtu.be/abc", tmp_path)
+
+    assert (video.title, video.channel, video.description) == ("", "", "")
+    assert video.captions is None
+
+
+def test_fetch_reports_download_errors(monkeypatch, tmp_path):
+    from transcriber.types import TranscriberError
+    from transcriber.youtube import fetch
+
+    _fake_yt_dlp(monkeypatch, download_error="This video is private")
+
+    with pytest.raises(TranscriberError, match="This video is private"):
+        fetch("https://youtu.be/abc", tmp_path)
+
+
+def test_fetch_requires_yt_dlp(monkeypatch, tmp_path):
+    import sys
+
+    from transcriber.types import TranscriberError
+    from transcriber.youtube import fetch
+
+    monkeypatch.setitem(sys.modules, "yt_dlp", None)
+    with pytest.raises(TranscriberError, match="pip install"):
+        fetch("https://youtu.be/abc", tmp_path)
