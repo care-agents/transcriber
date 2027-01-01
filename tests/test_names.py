@@ -1,4 +1,4 @@
-from transcriber.names import name_speakers
+from transcriber.names import name_speakers, suggest_names
 from transcriber.types import Word
 
 
@@ -58,3 +58,52 @@ def test_returns_new_words_and_leaves_input_unchanged():
     assert result == [Word(0, 1, "hi", "Anna")]
     assert result[0] is not word
     assert word.speaker == "A"
+
+
+def test_suggests_names_from_title():
+    assert suggest_names("Rust in 2026 with Anna Smith and Ben Jones", "", "") == [
+        "Anna Smith",
+        "Ben Jones",
+    ]
+
+
+def test_with_must_be_lower_case():
+    assert suggest_names("Cooking With Fresh Herbs", "", "") == []
+
+
+def test_cues_and_multiple_names():
+    title = "Interview With Anna Smith, Ben Jones & Zoë O'Brien-Hall\nGuests: Cara Lee and Dan Fox"
+    assert suggest_names(title, "", "") == [
+        "Anna Smith",
+        "Ben Jones",
+        "Zoë O'Brien-Hall",
+        "Cara Lee",
+        "Dan Fox",
+    ]
+
+
+def test_cues_ignore_case_and_allow_punctuation():
+    for cue in ("Guest.", "GUESTS:", "host", "Hosts:", "hosted by", "Ft.", "FEAT:", "featuring"):
+        assert suggest_names(f"{cue} Anna Smith", "", "") == ["Anna Smith"], cue
+
+
+def test_description_names_come_after_title_and_duplicates_are_removed():
+    assert suggest_names(
+        "A talk with Anna Smith",
+        "",
+        "Hosted by anna smith\nFeaturing Ben Jones and ANNA SMITH",
+    ) == ["Anna Smith", "Ben Jones"]
+
+
+def test_channel_is_last_and_must_be_exactly_two_word_name():
+    assert suggest_names("", "Ben Jones", "") == ["Ben Jones"]
+    assert suggest_names("with Anna Smith", "Anna Smith", "") == ["Anna Smith"]
+    assert suggest_names("", "Anna Smith Talks", "with Cara Lee") == ["Cara Lee"]
+    assert suggest_names("", "Anna", "") == []
+
+
+def test_three_word_names_and_non_names():
+    assert suggest_names("with Anna Marie Smith", "", "") == ["Anna Marie Smith"]
+    assert suggest_names("with Anna", "", "") == []
+    assert suggest_names("with Anna Smith Ben Jones", "", "") == []
+    assert suggest_names("Anna Smith and Ben Jones", "", "") == []
