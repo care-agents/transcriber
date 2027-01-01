@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "transcriber"
+version = "0.1.0"
+description = "Turn local files and YouTube videos into Markdown transcripts with speakers"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+speakers = ["pyannote.audio>=4"]
+youtube = ["yt-dlp[default]"]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+transcribe = "transcriber.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
