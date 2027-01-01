@@ -1,9 +1,15 @@
 """Speech recognition with whisper.cpp."""
 
+import io
+import json
 import re
+import shutil
+import subprocess
+import sys
+import wave
 from pathlib import Path
 
-from .types import Audio, Word
+from .types import SAMPLE_RATE, Audio, TranscriberError, Word
 
 _SPECIAL_TOKEN = re.compile(r"^(?:\[_[^\]]*\]|<\|.*\|>)$")
 _SOUND_TAG = re.compile(r"^(?:\[[^\]]*\]|\([^)]*\))$")
@@ -48,6 +54,58 @@ def parse_result(result: dict) -> list[Word]:
     return words
 
 
+def _run_whisper(args: list[str], wav: bytes) -> tuple[dict | None, str]:
+    result = subprocess.run(args, input=wav, capture_output=True, check=False)
+    output = result.stdout.decode("utf-8", errors="replace")
+    error = result.stderr.decode("utf-8", errors="replace")
+    if result.returncode != 0:
+        return None, error
+    try:
+        parsed = json.loads(output)
+    except json.JSONDecodeError:
+        return None, error
+    if not isinstance(parsed, dict):
+        return None, error
+    return parsed, error
+
+
 def recognise(audio: Audio, model: Path) -> list[Word]:
     """Recognise speech on the graphics card, falling back to the CPU with a warning."""
-    raise NotImplementedError("issue 5")
+    whisper = shutil.which("whisper-cli")
+    if whisper is None:
+        raise TranscriberError("whisper-cli is not installed")
+    if not model.is_file():
+        raise TranscriberError(f"model file not found: {model.name}")
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(SAMPLE_RATE)
+        wav_file.writeframes(audio.pcm)
+    wav = buffer.getvalue()
+
+    args = [
+        whisper,
+        "-m",
+        str(model),
+        "-f",
+        "-",
+        "-of",
+        "-",
+        "-ojf",
+        "-np",
+        "-l",
+        "auto",
+    ]
+    parsed, _ = _run_whisper(args, wav)
+    if parsed is None:
+        print("warning: whisper-cli failed, retrying on CPU", file=sys.stderr)
+        parsed, error = _run_whisper([*args, "-ng"], wav)
+        if parsed is None:
+            lines = error.strip().splitlines()
+            last_line = lines[-1].strip() if lines else ""
+            if not last_line:
+                last_line = "no error output"
+            raise TranscriberError(f"whisper-cli failed on CPU: {last_line}")
+    return parse_result(parsed)
