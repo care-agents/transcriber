@@ -1,6 +1,8 @@
 """The `transcribe` command."""
 
 import argparse
+import importlib.util
+import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -28,13 +30,34 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _has_module(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
 def check() -> None:
     """Print what is installed and what is missing."""
-    raise NotImplementedError("issue 16")
+    tools = [
+        ("ffmpeg", shutil.which("ffmpeg") is not None, "extracting sound from files"),
+        ("whisper-cli", shutil.which("whisper-cli") is not None, "speech recognition"),
+        ("deno", shutil.which("deno") is not None, "YouTube downloads"),
+        ("yt-dlp", _has_module("yt_dlp"), "downloading YouTube videos"),
+        ("pyannote.audio", _has_module("pyannote.audio"), "identifying speakers"),
+    ]
+    for name, found, purpose in tools:
+        if found:
+            print(f"{name}: found")
+        else:
+            print(f"{name}: missing ({purpose})")
 
 
 def run(args: argparse.Namespace) -> None:
     """Transcribe the source, or show the setup check."""
+    if args.check:
+        check()
+        return
     raise TranscriberError("not built yet (issues 16 and 17)")
 
 
