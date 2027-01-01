@@ -1,4 +1,4 @@
-from transcriber.names import name_speakers, suggest_names
+from transcriber.names import ask_names, name_speakers, suggest_names
 from transcriber.types import Word
 
 
@@ -107,3 +107,73 @@ def test_three_word_names_and_non_names():
     assert suggest_names("with Anna", "", "") == []
     assert suggest_names("with Anna Smith Ben Jones", "", "") == []
     assert suggest_names("Anna Smith and Ben Jones", "", "") == []
+
+
+def _inputs(monkeypatch, answers):
+    given = iter(answers)
+    calls = []
+
+    def fake_input():
+        calls.append(None)
+        try:
+            return next(given)
+        except StopIteration:
+            raise EOFError from None
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    return calls
+
+
+def test_ask_names_prints_choices_and_quotes_opening(monkeypatch, capsys):
+    words = [
+        Word(4, 5, "Welcome", "A"),
+        Word(5, 6, "back", "A"),
+        Word(6, 7, "everyone", "B"),
+    ]
+    calls = _inputs(monkeypatch, ["1", "Ben"])
+    assert ask_names(words, ["Anna Smith", "Ben Jones"]) == ["Anna Smith", "Ben"]
+    assert len(calls) == 2
+    assert capsys.readouterr().out == (
+        "Names found: Anna Smith, Ben Jones\n"
+        'Speaker 1, 0:04: "Welcome back"\n'
+        "Name (1 = Anna Smith, 2 = Ben Jones, Enter to skip):\n"
+        'Speaker 2, 0:06: "everyone"\n'
+        "Name (1 = Anna Smith, 2 = Ben Jones, Enter to skip):\n"
+    )
+
+
+def test_ask_names_quotes_at_most_twelve_words(monkeypatch, capsys):
+    words = [Word(index, index + 1, str(index + 1), "A") for index in range(14)]
+    _inputs(monkeypatch, [""])
+    assert ask_names(words, []) == [""]
+    assert '"1 2 3 4 5 6 7 8 9 10 11 12..."' in capsys.readouterr().out
+
+
+def test_ask_names_ignores_none_speakers_and_uses_mmss(monkeypatch, capsys):
+    words = [
+        Word(0, 1, "intro", None),
+        Word(65, 66, "hello", "A"),
+        Word(66, 67, "aside", None),
+        Word(67, 68, "there", "A"),
+    ]
+    _inputs(monkeypatch, ["Anna"])
+    assert ask_names(words, []) == ["Anna"]
+    out = capsys.readouterr().out
+    assert out.startswith('Speaker 1, 1:05: "hello there"\n')
+    assert "Names found" not in out
+    assert "Name (Enter to skip):\n" in out
+
+
+def test_ask_names_blank_retries_number_and_trims(monkeypatch, capsys):
+    words = [Word(0, 1, "hi", "A"), Word(1, 2, "yo", "B"), Word(2, 3, "hey", "C")]
+    _inputs(monkeypatch, ["", "9", "2", "  Cara  "])
+    assert ask_names(words, ["Anna", "Ben"]) == ["", "Ben", "Cara"]
+    out = capsys.readouterr().out
+    assert out.count("Name (1 = Anna, 2 = Ben, Enter to skip):") == 4
+
+
+def test_ask_names_eof_gives_remaining_speakers_empty_names(monkeypatch):
+    words = [Word(0, 1, "hi", "A"), Word(1, 2, "yo", "B"), Word(2, 3, "hey", "C")]
+    calls = _inputs(monkeypatch, ["Anna"])
+    assert ask_names(words, ["Anna"]) == ["Anna", "", ""]
+    assert len(calls) == 2
