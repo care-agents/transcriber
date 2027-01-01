@@ -1,10 +1,12 @@
 """Fetch videos and captions from YouTube. The only module that uses yt-dlp."""
 
+import json
 import re
+import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .types import Video, Word
+from .types import TranscriberError, Video, Word
 
 _ID = re.compile(r"[A-Za-z0-9_-]{11}")
 _HOSTS = {"youtube.com", "youtube-nocookie.com", "youtu.be"}
@@ -199,6 +201,73 @@ def parse_captions(data: dict) -> list[Word]:
     return words
 
 
+def _detail(info: object, key: str) -> str:
+    value = info.get(key) if isinstance(info, dict) else None
+    return value if isinstance(value, str) else ""
+
+
 def fetch(link: str, folder: Path, automatic: bool = False) -> Video:
     """Download the video as an .mp4 into `folder`, with its details and captions."""
-    raise NotImplementedError("issue 15")
+    try:
+        import yt_dlp
+    except ImportError as error:
+        raise TranscriberError(
+            "YouTube downloads need yt-dlp: pip install 'yt-dlp[default]'"
+        ) from error
+
+    options = {
+        "outtmpl": str(folder / "%(id)s.%(ext)s"),
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
+        "format": (
+            "bestvideo[ext=mp4][height<=360]+bestaudio[ext=m4a]"
+            "/best[ext=mp4][height<=360]"
+            "/bestvideo[height<=360]+bestaudio"
+            "/best"
+        ),
+        "writeautomaticsub": automatic,
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(link, download=False)
+            live_status = info.get("live_status") if isinstance(info, dict) else None
+            if live_status in ("is_live", "is_upcoming", "post_live"):
+                raise TranscriberError(
+                    "This YouTube video is live, upcoming or was live; "
+                    "wait until it is available and try again"
+                )
+
+            captions: tuple[Word, ...] | None = None
+            track = pick_captions(info, automatic)
+            if track is not None:
+                try:
+                    data = ydl.urlopen(track["url"]).read()
+                    words = parse_captions(json.loads(data))
+                    if words:
+                        captions = tuple(words)
+                    else:
+                        print(
+                            "warning: YouTube captions had no words; using speech recognition",
+                            file=sys.stderr,
+                        )
+                except Exception as error:  # noqa: BLE001
+                    print(
+                        f"warning: could not read YouTube captions ({error}); "
+                        "using speech recognition",
+                        file=sys.stderr,
+                    )
+
+            downloaded = ydl.extract_info(link, download=True)
+            filepath = downloaded["requested_downloads"][0]["filepath"]
+            return Video(
+                link=link,
+                title=_detail(downloaded, "title") or _detail(info, "title"),
+                channel=_detail(downloaded, "channel") or _detail(info, "channel"),
+                description=_detail(downloaded, "description") or _detail(info, "description"),
+                path=Path(filepath),
+                captions=captions,
+            )
+    except yt_dlp.utils.DownloadError as error:
+        raise TranscriberError(f"YouTube download failed: {error}") from error
