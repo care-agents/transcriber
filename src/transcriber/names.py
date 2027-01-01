@@ -1,6 +1,7 @@
 """Give speakers their real names."""
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from .types import Word
 
@@ -10,7 +11,16 @@ def name_speakers(words: Sequence[Word], names: Sequence[str]) -> list[Word]:
 
     An empty name means that speaker was skipped.
     """
-    raise NotImplementedError("issue 9")
+    numbers: dict[str, int] = {}
+    result: list[Word] = []
+    for word in words:
+        if word.speaker is None:
+            result.append(replace(word))
+            continue
+        number = numbers.setdefault(word.speaker, len(numbers) + 1)
+        name = names[number - 1].strip() if number <= len(names) else ""
+        result.append(replace(word, speaker=name or f"Speaker {number}"))
+    return result
 
 
 def suggest_names(title: str, channel: str, description: str) -> list[str]:
