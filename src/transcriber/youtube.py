@@ -58,9 +58,88 @@ def video_id(link: str) -> str | None:
         return None
 
 
+def _json3(track: object) -> dict | None:
+    if not isinstance(track, list):
+        return None
+    for entry in track:
+        if not isinstance(entry, dict) or entry.get("ext") != "json3":
+            continue
+        url = entry.get("url")
+        if isinstance(url, str):
+            try:
+                query = parse_qs(urlsplit(url).query, keep_blank_values=True)
+            except ValueError:
+                continue
+            if "tlang" in query:
+                continue
+        return entry
+    return None
+
+
+def _base(key: str) -> str:
+    return key.split("-", 1)[0]
+
+
+def _is_orig(key: object) -> bool:
+    return isinstance(key, str) and key.endswith("-orig") and len(key) > len("-orig")
+
+
 def pick_captions(info: dict, automatic: bool = False) -> dict | None:
     """Choose a caption track from yt-dlp's video details, or None if none is suitable."""
-    raise NotImplementedError("issue 13")
+    if not isinstance(info, dict):
+        return None
+    written = info.get("subtitles")
+    if not isinstance(written, dict):
+        written = {}
+    auto = info.get("automatic_captions")
+    if not isinstance(auto, dict):
+        auto = {}
+
+    language = info.get("language")
+    if not isinstance(language, str) or not language:
+        language = None
+    if language is None:
+        for key in auto:
+            if _is_orig(key):
+                language = key[: -len("-orig")]
+                break
+
+    if language is not None:
+        if language in written:
+            chosen = _json3(written[language])
+            if chosen is not None:
+                return chosen
+        for key, track in written.items():
+            if isinstance(key, str) and key != language and _base(key) == _base(language):
+                chosen = _json3(track)
+                if chosen is not None:
+                    return chosen
+    else:
+        candidates = []
+        for track in written.values():
+            chosen = _json3(track)
+            if chosen is not None:
+                candidates.append(chosen)
+        if len(candidates) == 1:
+            return candidates[0]
+
+    if automatic and language is not None:
+        base = _base(language)
+        order = [f"{language}-orig"]
+        order += [
+            key
+            for key in auto
+            if _is_orig(key) and key != f"{language}-orig" and _base(key[:-5]) == base
+        ]
+        order.append(language)
+        order += [
+            key for key in auto if isinstance(key, str) and key != language and _base(key) == base
+        ]
+        for key in order:
+            chosen = _json3(auto.get(key))
+            if chosen is not None:
+                return chosen
+    return None
 
 
 def parse_captions(data: dict) -> list[Word]:
