@@ -1,9 +1,10 @@
 """Work out who is speaking."""
 
+import sys
 from collections.abc import Sequence
 from dataclasses import replace
 
-from .types import Audio, Turn, Word
+from .types import SAMPLE_RATE, Audio, TranscriberError, Turn, Word
 
 
 def assign_speakers(words: Sequence[Word], turns: Sequence[Turn]) -> list[Word]:
@@ -42,14 +43,65 @@ def assign_speakers(words: Sequence[Word], turns: Sequence[Turn]) -> list[Word]:
 
 def gpu_name() -> str | None:
     """Return "cuda" or "mps" if PyTorch can use that graphics card, otherwise None."""
-    raise NotImplementedError("issue 8")
+    try:
+        import torch
+    except ImportError:
+        return None
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return None
 
 
 def run_pipeline(audio: Audio, device: str) -> list[Turn]:
     """Run pyannote on one device: "cuda", "mps" or "cpu"."""
-    raise NotImplementedError("issue 8")
+    import torch
+    from pyannote.audio import Pipeline
+
+    pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1")
+    pipeline = pipeline.to(torch.device(device))
+
+    samples = torch.frombuffer(bytearray(audio.pcm), dtype=torch.int16)
+    waveform = (samples.float() / 32768.0).unsqueeze(0)
+    result = pipeline({"waveform": waveform, "sample_rate": SAMPLE_RATE})
+
+    return [
+        Turn(start=turn.start, end=turn.end, speaker=speaker)
+        for turn, speaker in result.exclusive_speaker_diarization
+    ]
 
 
 def find_turns(audio: Audio) -> list[Turn]:
     """Find who spoke when, on the graphics card if possible and otherwise the CPU."""
-    raise NotImplementedError("issue 8")
+    device = gpu_name()
+    if device is None:
+        return _run_cpu(audio)
+
+    try:
+        return run_pipeline(audio, device)
+    except ImportError as error:
+        raise TranscriberError(
+            "speaker recognition needs PyTorch and pyannote.audio: pip install pyannote.audio"
+        ) from error
+    except Exception as error:  # noqa: BLE001
+        print(
+            f"Could not use the graphics card ({error}); falling back to the CPU.",
+            file=sys.stderr,
+        )
+
+    return _run_cpu(audio)
+
+
+def _run_cpu(audio: Audio) -> list[Turn]:
+    try:
+        return run_pipeline(audio, "cpu")
+    except ImportError as error:
+        raise TranscriberError(
+            "speaker recognition needs PyTorch and pyannote.audio: pip install pyannote.audio"
+        ) from error
+    except Exception as error:
+        raise TranscriberError(
+            "Could not run the speaker model. Accept its conditions on Hugging Face and log in "
+            f"with hf auth login: {error}"
+        ) from error
