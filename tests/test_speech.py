@@ -1,5 +1,11 @@
-from transcriber.speech import parse_result
-from transcriber.types import Word
+import io
+import json
+import wave
+
+import pytest
+
+from transcriber.speech import parse_result, recognise
+from transcriber.types import SAMPLE_RATE, Audio, TranscriberError, Word
 
 
 def test_parse_result_from_issue_example():
@@ -132,3 +138,241 @@ def test_space_only_token_ends_current_word():
         ]
     }
     assert parse_result(result) == [Word(0.0, 0.4, "foo"), Word(0.5, 1.0, "bar")]
+
+
+class Result:
+    def __init__(self, stdout=b"", stderr=b"", returncode=0):
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+
+
+def full_json(text=" Hi"):
+    return json.dumps(
+        {
+            "transcription": [
+                {
+                    "text": text,
+                    "offsets": {"from": 0, "to": 500},
+                    "tokens": [
+                        {"text": text, "offsets": {"from": 0, "to": 500}},
+                    ],
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+
+def test_sends_complete_wav_and_parses_json(monkeypatch, tmp_path, capsys):
+    model = tmp_path / "my model é.bin"
+    model.write_bytes(b"model")
+    pcm = b"\x01\x02" * 800
+    seen = {}
+
+    def run(args, **kwargs):
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return Result(stdout=full_json())
+
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr("transcriber.speech.subprocess.run", run)
+    result = recognise(Audio(pcm), model)
+
+    assert result == [Word(0.0, 0.5, "Hi")]
+    assert capsys.readouterr().err == ""
+    args = seen["args"]
+    assert isinstance(args, list)
+    assert args == [
+        "/bin/whisper-cli",
+        "-m",
+        str(model),
+        "-f",
+        "-",
+        "-of",
+        "-",
+        "-ojf",
+        "-np",
+        "-l",
+        "auto",
+    ]
+    assert args[args.index("-m") + 1] == str(model)
+    assert args[args.index("-f") + 1] == "-"
+    assert args[args.index("-of") + 1] == "-"
+    assert "-ng" not in args
+    kwargs = seen["kwargs"]
+    assert kwargs.get("capture_output") is True
+    assert kwargs.get("check") is False
+    assert not kwargs.get("shell", False)
+    wav = kwargs["input"]
+    assert wav.startswith(b"RIFF")
+    with wave.open(io.BytesIO(wav), "rb") as wav_file:
+        assert wav_file.getnchannels() == 1
+        assert wav_file.getsampwidth() == 2
+        assert wav_file.getframerate() == SAMPLE_RATE
+        assert wav_file.getnframes() == len(pcm) // 2
+        assert wav_file.readframes(wav_file.getnframes()) == pcm
+
+
+@pytest.mark.parametrize("pcm", [b"", b"\x01\x02\x03"])
+def test_empty_and_odd_length_pcm_are_written_as_wav(monkeypatch, tmp_path, pcm):
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"model")
+    seen = {}
+
+    def run(args, **kwargs):
+        seen["kwargs"] = kwargs
+        return Result(stdout=full_json())
+
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr("transcriber.speech.subprocess.run", run)
+    recognise(Audio(pcm), model)
+
+    with wave.open(io.BytesIO(seen["kwargs"]["input"]), "rb") as wav_file:
+        assert wav_file.getnchannels() == 1
+        assert wav_file.getsampwidth() == 2
+        assert wav_file.getframerate() == SAMPLE_RATE
+        complete_pcm = pcm[: len(pcm) // 2 * 2]
+        assert wav_file.readframes(wav_file.getnframes()) == complete_pcm
+
+
+def test_missing_whisper_cli_mentions_it(monkeypatch, tmp_path):
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"model")
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: None)
+    monkeypatch.setattr(
+        "transcriber.speech.subprocess.run", lambda args, **kwargs: pytest.fail("ran")
+    )
+    with pytest.raises(TranscriberError, match="whisper-cli"):
+        recognise(Audio(b"\x00\x00"), model)
+
+
+def test_missing_model_names_it_and_runs_nothing(monkeypatch, tmp_path):
+    model = tmp_path / "missing model.bin"
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr(
+        "transcriber.speech.subprocess.run", lambda args, **kwargs: pytest.fail("ran")
+    )
+    with pytest.raises(TranscriberError, match="missing model.bin"):
+        recognise(Audio(b"\x00\x00"), model)
+
+
+def test_gpu_error_warns_and_retries_on_cpu(monkeypatch, tmp_path, capsys):
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"model")
+    pcm = b"\x01\x02" * 100
+    calls = []
+    responses = [
+        Result(stderr=b"no gpu", returncode=1),
+        Result(stdout=full_json(" Hello")),
+    ]
+
+    def run(args, **kwargs):
+        calls.append((args, kwargs))
+        return responses.pop(0)
+
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr("transcriber.speech.subprocess.run", run)
+    result = recognise(Audio(pcm), model)
+
+    assert result == [Word(0.0, 0.5, "Hello")]
+    assert "CPU" in capsys.readouterr().err
+    assert len(calls) == 2
+    first_args, first_kwargs = calls[0]
+    second_args, second_kwargs = calls[1]
+    assert "-ng" not in first_args
+    assert second_args == [*first_args, "-ng"]
+    assert first_args[first_args.index("-f") + 1] == "-"
+    assert second_args[second_args.index("-f") + 1] == "-"
+    assert first_args[first_args.index("-of") + 1] == "-"
+    assert second_args[second_args.index("-of") + 1] == "-"
+    with wave.open(io.BytesIO(first_kwargs["input"]), "rb") as wav_file:
+        assert wav_file.readframes(wav_file.getnframes()) == pcm
+    assert second_kwargs["input"] == first_kwargs["input"]
+
+
+@pytest.mark.parametrize("stdout", [b"not json", b""])
+def test_invalid_json_warns_and_retries_on_cpu(monkeypatch, tmp_path, capsys, stdout):
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"model")
+    calls = []
+    responses = [Result(stdout=stdout), Result(stdout=full_json())]
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return responses.pop(0)
+
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr("transcriber.speech.subprocess.run", run)
+    result = recognise(Audio(b"\x00\x00"), model)
+
+    assert result == [Word(0.0, 0.5, "Hi")]
+    assert "CPU" in capsys.readouterr().err
+    assert len(calls) == 2
+    assert "-ng" not in calls[0]
+    assert "-ng" in calls[1]
+
+
+def test_both_runs_fail_with_last_cpu_error_line(monkeypatch, tmp_path, capsys):
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"model")
+    calls = []
+    responses = [
+        Result(stderr=b"gpu failed", returncode=1),
+        Result(stderr=b"first line\nlast cpu error\n", returncode=1),
+    ]
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return responses.pop(0)
+
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr("transcriber.speech.subprocess.run", run)
+    with pytest.raises(TranscriberError, match="last cpu error") as excinfo:
+        recognise(Audio(b"\x00\x00"), model)
+
+    assert "first line" not in str(excinfo.value)
+    assert "CPU" in capsys.readouterr().err
+    assert len(calls) == 2
+    assert "-ng" in calls[1]
+
+
+def test_invalid_json_on_cpu_run_raises(monkeypatch, tmp_path, capsys):
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"model")
+    responses = [
+        Result(stderr=b"gpu failed", returncode=1),
+        Result(stdout=b"still not json"),
+    ]
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr(
+        "transcriber.speech.subprocess.run", lambda args, **kwargs: responses.pop(0)
+    )
+    with pytest.raises(TranscriberError):
+        recognise(Audio(b"\x00\x00"), model)
+    assert "CPU" in capsys.readouterr().err
+
+
+def test_invalid_utf8_output_is_replaced(monkeypatch, tmp_path):
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"model")
+    stdout = b'{"transcription": [{"text": " \xff", "offsets": {"from": 0, "to": 500}, "tokens": [{"text": " \xff", "offsets": {"from": 0, "to": 500}}]}]}'
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr(
+        "transcriber.speech.subprocess.run", lambda args, **kwargs: Result(stdout=stdout)
+    )
+    assert recognise(Audio(b"\x00\x00"), model) == [Word(0.0, 0.5, "\ufffd")]
+
+
+def test_invalid_utf8_error_output_is_replaced(monkeypatch, tmp_path):
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"model")
+    responses = [
+        Result(stderr=b"no gpu", returncode=1),
+        Result(stderr=b"bad \xff\n", returncode=1),
+    ]
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr(
+        "transcriber.speech.subprocess.run", lambda args, **kwargs: responses.pop(0)
+    )
+    with pytest.raises(TranscriberError, match="bad \ufffd"):
+        recognise(Audio(b"\x00\x00"), model)
