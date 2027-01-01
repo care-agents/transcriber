@@ -142,9 +142,61 @@ def pick_captions(info: dict, automatic: bool = False) -> dict | None:
     return None
 
 
+def _clean_caption_text(text: str) -> str:
+    text = re.sub(r"\[[^\]]*\]", "", text)
+    return text.replace("♪", "").replace(">>", "")
+
+
 def parse_captions(data: dict) -> list[Word]:
     """Convert a YouTube json3 caption file into timed words."""
-    raise NotImplementedError("issue 14")
+    raw_events = data.get("events", []) if isinstance(data, dict) else []
+    if not isinstance(raw_events, list):
+        return []
+
+    events = []
+    for event in raw_events:
+        if not isinstance(event, dict):
+            continue
+        segs = event.get("segs")
+        if not isinstance(segs, list) or event.get("aAppend"):
+            continue
+        start = float(event.get("tStartMs", 0)) / 1000
+        duration = float(event.get("dDurationMs", 0)) / 1000
+        events.append((start, start + duration, segs))
+
+    words: list[Word] = []
+    for index, (event_start, event_end, segs) in enumerate(events):
+        if index + 1 < len(events):
+            event_end = min(event_end, events[index + 1][0])
+
+        timed_segments: list[tuple[float, list[str]]] = []
+        for seg in segs:
+            if not isinstance(seg, dict):
+                continue
+            text = seg.get("utf8", "")
+            if not isinstance(text, str):
+                continue
+            parts = _clean_caption_text(text).split()
+            if not parts:
+                continue
+            offset = float(seg.get("tOffsetMs", 0)) / 1000
+            timed_segments.append((event_start + offset, parts))
+
+        for seg_index, (seg_start, parts) in enumerate(timed_segments):
+            if seg_index + 1 < len(timed_segments):
+                seg_end = timed_segments[seg_index + 1][0]
+            else:
+                seg_end = event_end
+            step = (seg_end - seg_start) / len(parts)
+            for word_index, part in enumerate(parts):
+                words.append(
+                    Word(
+                        start=seg_start + word_index * step,
+                        end=seg_start + (word_index + 1) * step,
+                        text=part,
+                    )
+                )
+    return words
 
 
 def fetch(link: str, folder: Path, automatic: bool = False) -> Video:
