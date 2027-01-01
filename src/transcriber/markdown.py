@@ -17,4 +17,13 @@ def format_timestamp(seconds: float) -> str:
 
 def render(transcript: Transcript) -> str:
     """Return the whole transcript as Markdown."""
-    raise NotImplementedError("issue 2")
+    blocks = [f"# {transcript.title}", f"Source: {transcript.source}"]
+    for paragraph in transcript.paragraphs:
+        timestamp = format_timestamp(paragraph.start)
+        if paragraph.speaker is None:
+            heading = f"[{timestamp}]"
+        else:
+            heading = f"**{paragraph.speaker}** [{timestamp}]"
+        blocks.append(heading)
+        blocks.append(paragraph.text)
+    return "\n\n".join(blocks) + "\n"
