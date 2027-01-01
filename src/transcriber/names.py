@@ -181,6 +181,61 @@ def suggest_names(title: str, channel: str, description: str) -> list[str]:
     return names
 
 
+def _timestamp(seconds: float) -> str:
+    total = int(seconds)
+    minutes, secs = divmod(total, 60)
+    return f"{minutes}:{secs:02d}"
+
+
+def _opening(spoken: Sequence[Word], start: int, speaker: str) -> str:
+    opening: list[str] = []
+    for word in spoken[start:]:
+        if word.speaker != speaker:
+            break
+        opening.append(word.text)
+    truncated = len(opening) > 12
+    quote = " ".join(opening[:12])
+    return quote + ("..." if truncated else "")
+
+
 def ask_names(words: Sequence[Word], suggestions: Sequence[str]) -> list[str]:
     """Quote each speaker and ask who they are. Skipped speakers get an empty name."""
-    raise NotImplementedError("issue 11")
+    spoken = [word for word in words if word.speaker is not None]
+    speakers: list[str] = []
+    starts: list[int] = []
+    for index, word in enumerate(spoken):
+        if word.speaker not in speakers:
+            speakers.append(word.speaker)
+            starts.append(index)
+
+    if suggestions:
+        print(f"Names found: {', '.join(suggestions)}")
+        choices = ", ".join(f"{number} = {name}" for number, name in enumerate(suggestions, 1))
+        prompt = f"Name ({choices}, Enter to skip):"
+    else:
+        prompt = "Name (Enter to skip):"
+
+    names: list[str] = []
+    for number, (speaker, start) in enumerate(zip(speakers, starts), 1):
+        quote = _opening(spoken, start, speaker)
+        print(f'Speaker {number}, {_timestamp(spoken[start].start)}: "{quote}"')
+        while True:
+            print(prompt)
+            try:
+                answer = input()
+            except EOFError:
+                names.extend([""] * (len(speakers) - len(names)))
+                return names
+            stripped = answer.strip()
+            if not stripped:
+                names.append("")
+                break
+            if re.fullmatch(r"\d+", stripped):
+                choice = int(stripped)
+                if 1 <= choice <= len(suggestions):
+                    names.append(suggestions[choice - 1])
+                    break
+                continue
+            names.append(stripped)
+            break
+    return names
