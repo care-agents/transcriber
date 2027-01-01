@@ -1,6 +1,7 @@
 import pytest
 
-from transcriber.youtube import pick_captions, video_id
+from transcriber.types import Word
+from transcriber.youtube import parse_captions, pick_captions, video_id
 
 VIDEO_ID = "dQw4w9WgXcQ"
 
@@ -220,3 +221,141 @@ def test_pick_captions_automatic_region_prefers_exact_language_over_base():
         },
     }
     assert pick_captions(info, automatic=True) == exact
+
+
+def _event(start, duration, *segs, **extra):
+    return {
+        "tStartMs": start,
+        "dDurationMs": duration,
+        "segs": [seg if isinstance(seg, dict) else {"utf8": seg} for seg in segs],
+        **extra,
+    }
+
+
+def test_parse_captions_issue_example():
+    data = {
+        "events": [
+            _event(1000, 2000, "Hello there"),
+            _event(4000, 3000, "so", {"utf8": " today", "tOffsetMs": 400}),
+            _event(5000, 2000, "\n", aAppend=1),
+        ]
+    }
+    assert parse_captions(data) == [
+        Word(1.0, 2.0, "Hello"),
+        Word(2.0, 3.0, "there"),
+        Word(4.0, 4.4, "so"),
+        Word(4.4, 7.0, "today"),
+    ]
+
+
+def test_parse_captions_line_break_segment_does_not_truncate_word():
+    data = {
+        "events": [
+            _event(
+                4000,
+                3000,
+                "so",
+                {"utf8": " today", "tOffsetMs": 400},
+                "\n",
+            )
+        ]
+    }
+    assert parse_captions(data) == [
+        Word(4.0, 4.4, "so"),
+        Word(4.4, 7.0, "today"),
+    ]
+
+
+def test_parse_captions_multiline_event_with_break_segments():
+    data = {
+        "events": [
+            _event(
+                6000,
+                3000,
+                "Oh ",
+                {"utf8": "hi", "tOffsetMs": 150},
+                "\n",
+                {"utf8": "Mark", "tOffsetMs": 900},
+                "\n",
+            )
+        ]
+    }
+    assert parse_captions(data) == [
+        Word(6.0, 6.15, "Oh"),
+        Word(6.15, 6.9, "hi"),
+        Word(6.9, 9.0, "Mark"),
+    ]
+
+
+def test_parse_captions_skips_events_without_segs_and_aAppend():
+    data = {
+        "events": [
+            {"tStartMs": 0, "dDurationMs": 1000},
+            _event(1000, 1000, "hello", aAppend=1),
+            _event(2000, 1000, "world"),
+        ]
+    }
+    assert parse_captions(data) == [Word(2.0, 3.0, "world")]
+
+
+def test_parse_captions_event_ends_at_next_kept_event():
+    data = {
+        "events": [
+            _event(1000, 5000, "first"),
+            _event(1500, 1000, "next", aAppend=1),
+            _event(3000, 1000, "second"),
+        ]
+    }
+    assert parse_captions(data) == [
+        Word(1.0, 3.0, "first"),
+        Word(3.0, 4.0, "second"),
+    ]
+
+
+def test_parse_captions_removes_sound_tags_and_symbols():
+    data = {"events": [_event(0, 3000, "[Music]♪ hello >> there [door slams] (laughs)")]}
+    assert parse_captions(data) == [
+        Word(0.0, 1.0, "hello"),
+        Word(1.0, 2.0, "there"),
+        Word(2.0, 3.0, "(laughs)"),
+    ]
+
+
+def test_parse_captions_removes_tags_before_dividing_time():
+    data = {"events": [_event(0, 2000, "[Music] hello world")]}
+    assert parse_captions(data) == [
+        Word(0.0, 1.0, "hello"),
+        Word(1.0, 2.0, "world"),
+    ]
+
+
+def test_parse_captions_splits_on_newlines_and_repeated_spaces():
+    data = {"events": [_event(0, 4000, "one\n  two   three")]}
+    assert parse_captions(data) == [
+        Word(0.0, 4 / 3, "one"),
+        Word(4 / 3, 8 / 3, "two"),
+        Word(8 / 3, 4.0, "three"),
+    ]
+
+
+def test_parse_captions_tag_only_segment_does_not_truncate_previous():
+    data = {
+        "events": [
+            _event(
+                0,
+                2000,
+                "hello",
+                {"utf8": "[Music]", "tOffsetMs": 500},
+                {"utf8": "world", "tOffsetMs": 1000},
+            )
+        ]
+    }
+    assert parse_captions(data) == [
+        Word(0.0, 1.0, "hello"),
+        Word(1.0, 2.0, "world"),
+    ]
+
+
+def test_parse_captions_no_events():
+    assert parse_captions({}) == []
+    assert parse_captions({"events": []}) == []
