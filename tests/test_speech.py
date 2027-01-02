@@ -191,10 +191,10 @@ def test_sends_complete_wav_and_parses_json(monkeypatch, tmp_path, capsys):
         "-of",
         "-",
         "-ojf",
-        "-np",
         "-l",
         "auto",
     ]
+    assert "-np" not in args
     assert args[args.index("-m") + 1] == str(model)
     assert args[args.index("-f") + 1] == "-"
     assert args[args.index("-of") + 1] == "-"
@@ -376,3 +376,82 @@ def test_invalid_utf8_error_output_is_replaced(monkeypatch, tmp_path):
     )
     with pytest.raises(TranscriberError, match="bad \ufffd"):
         recognise(Audio(b"\x00\x00"), model)
+
+
+def test_successful_run_without_gpu_warns_once_about_cpu(monkeypatch, tmp_path, capsys):
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"model")
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return Result(
+            stdout=full_json(),
+            stderr=b"whisper_full: no GPU found, falling back to CPU\nmany detail lines\n",
+        )
+
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr("transcriber.speech.subprocess.run", run)
+    result = recognise(Audio(b"\x00\x00"), model)
+
+    assert result == [Word(0.0, 0.5, "Hi")]
+    assert len(calls) == 1
+    assert "-np" not in calls[0]
+    err = capsys.readouterr().err
+    assert "CPU" in err
+    assert err.count("CPU") == 1
+    assert "detail lines" not in err
+
+
+def test_successful_run_with_gpu_does_not_warn(monkeypatch, tmp_path, capsys):
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"model")
+
+    def run(args, **kwargs):
+        return Result(stdout=full_json(), stderr=b"whisper detail line\n")
+
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr("transcriber.speech.subprocess.run", run)
+    result = recognise(Audio(b"\x00\x00"), model)
+
+    assert result == [Word(0.0, 0.5, "Hi")]
+    assert capsys.readouterr().err == ""
+
+
+def test_failed_first_run_warns_once_even_if_second_run_lacks_gpu(monkeypatch, tmp_path, capsys):
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"model")
+    responses = [
+        Result(stderr=b"no GPU found\n", returncode=1),
+        Result(stdout=full_json(), stderr=b"no GPU found\nmore detail\n"),
+    ]
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr(
+        "transcriber.speech.subprocess.run", lambda args, **kwargs: responses.pop(0)
+    )
+    result = recognise(Audio(b"\x00\x00"), model)
+
+    assert result == [Word(0.0, 0.5, "Hi")]
+    err = capsys.readouterr().err
+    assert "CPU" in err
+    assert err.count("CPU") == 1
+
+
+def test_both_runs_fail_mentions_model_may_be_damaged(monkeypatch, tmp_path):
+    model = tmp_path / "ggml-model.bin"
+    model.write_bytes(b"model")
+    responses = [
+        Result(stderr=b"error: failed to initialize whisper context\n", returncode=1),
+        Result(stderr=b"what():  map::at\n", returncode=1),
+    ]
+    monkeypatch.setattr("transcriber.speech.shutil.which", lambda name: "/bin/whisper-cli")
+    monkeypatch.setattr(
+        "transcriber.speech.subprocess.run", lambda args, **kwargs: responses.pop(0)
+    )
+    with pytest.raises(TranscriberError) as excinfo:
+        recognise(Audio(b"\x00\x00"), model)
+
+    message = str(excinfo.value)
+    assert "map::at" in message
+    assert "ggml-model.bin" in message
+    assert "damaged" in message

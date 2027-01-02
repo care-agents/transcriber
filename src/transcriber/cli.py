@@ -156,6 +156,8 @@ def run(args: argparse.Namespace) -> None:
         check()
         return
     _check_output(args.output)
+    if not _has_module("pyannote.audio"):
+        raise TranscriberError("speaker detection needs pyannote.audio; pip install pyannote.audio")
     if youtube.video_id(args.source) is not None:
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
@@ -173,4 +175,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except TranscriberError as error:
         print(f"transcribe: {error}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("transcribe: stopped", file=sys.stderr)
+        return 130
     return 0

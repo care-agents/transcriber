@@ -94,11 +94,10 @@ def recognise(audio: Audio, model: Path) -> list[Word]:
         "-of",
         "-",
         "-ojf",
-        "-np",
         "-l",
         "auto",
     ]
-    parsed, _ = _run_whisper(args, wav)
+    parsed, error = _run_whisper(args, wav)
     if parsed is None:
         print("warning: whisper-cli failed, retrying on CPU", file=sys.stderr)
         parsed, error = _run_whisper([*args, "-ng"], wav)
@@ -107,5 +106,12 @@ def recognise(audio: Audio, model: Path) -> list[Word]:
             last_line = lines[-1].strip() if lines else ""
             if not last_line:
                 last_line = "no error output"
-            raise TranscriberError(f"whisper-cli failed on CPU: {last_line}")
+            raise TranscriberError(
+                f"whisper-cli failed on CPU: {last_line} (model file {model.name} may be damaged)"
+            )
+    elif "no GPU found" in error:
+        print(
+            "warning: no GPU found, using the CPU; recognition will be slow",
+            file=sys.stderr,
+        )
     return parse_result(parsed)
