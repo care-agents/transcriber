@@ -61,6 +61,33 @@ def _safe_name(title: str) -> str:
     return re.sub(r'[<>:"/\\|?*]', "-", title)
 
 
+_MAX_STEM_BYTES = 250
+
+
+def _short_stem(name: str) -> str:
+    if len(name.encode("utf-8")) <= _MAX_STEM_BYTES:
+        return name
+    kept: list[str] = []
+    size = 0
+    for char in name:
+        width = len(char.encode("utf-8"))
+        if size + width > _MAX_STEM_BYTES:
+            break
+        kept.append(char)
+        size += width
+    return "".join(kept).rstrip(" ")
+
+
+def _check_output(output: Path | None) -> None:
+    if output is None:
+        return
+    parent = output.parent
+    if not parent.is_dir():
+        raise TranscriberError(f"output folder does not exist or is not a folder: {parent}")
+    if output.is_dir():
+        raise TranscriberError(f"output is a folder: {output}")
+
+
 def _process(
     args: argparse.Namespace,
     path: Path,
@@ -73,7 +100,7 @@ def _process(
     if args.output is not None:
         output = args.output
     else:
-        output = Path.cwd() / f"{_safe_name(title)}.md"
+        output = Path.cwd() / f"{_short_stem(_safe_name(title))}.md"
         if output.exists():
             raise TranscriberError(
                 f"{output.name} already exists; use --output to choose another name"
@@ -128,6 +155,7 @@ def run(args: argparse.Namespace) -> None:
     if args.check:
         check()
         return
+    _check_output(args.output)
     if youtube.video_id(args.source) is not None:
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
