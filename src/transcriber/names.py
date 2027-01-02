@@ -4,6 +4,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import replace
 
+from .markdown import format_timestamp
 from .types import Word
 
 _WORD = re.compile(r"[^\W\d_]+(?:['’\-][^\W\d_]+)*")
@@ -181,32 +182,46 @@ def suggest_names(title: str, channel: str, description: str) -> list[str]:
     return names
 
 
-def _timestamp(seconds: float) -> str:
-    total = int(seconds)
-    minutes, secs = divmod(total, 60)
-    return f"{minutes}:{secs:02d}"
+def _stretches(spoken: Sequence[Word], speaker: str) -> list[list[Word]]:
+    """Maximal runs of one speaker's words; another speaker ends a stretch."""
+    stretches: list[list[Word]] = []
+    current: list[Word] = []
+    for word in spoken:
+        if word.speaker == speaker:
+            current.append(word)
+        elif current:
+            stretches.append(current)
+            current = []
+    if current:
+        stretches.append(current)
+    return stretches
 
 
-def _opening(spoken: Sequence[Word], start: int, speaker: str) -> str:
-    opening: list[str] = []
-    for word in spoken[start:]:
-        if word.speaker != speaker:
-            break
-        opening.append(word.text)
-    truncated = len(opening) > 12
-    quote = " ".join(opening[:12])
-    return quote + ("..." if truncated else "")
+def _best_stretch(spoken: Sequence[Word], speaker: str) -> list[Word]:
+    """First stretch of at least 4 words, else the longest, earliest of ties."""
+    stretches = _stretches(spoken, speaker)
+    for stretch in stretches:
+        if len(stretch) >= 4:
+            return stretch
+    best = stretches[0]
+    for stretch in stretches[1:]:
+        if len(stretch) > len(best):
+            best = stretch
+    return best
+
+
+def _quote(stretch: Sequence[Word]) -> str:
+    quote = " ".join(word.text for word in stretch[:12])
+    return quote + ("..." if len(stretch) > 12 else "")
 
 
 def ask_names(words: Sequence[Word], suggestions: Sequence[str]) -> list[str]:
     """Quote each speaker and ask who they are. Skipped speakers get an empty name."""
     spoken = [word for word in words if word.speaker is not None]
     speakers: list[str] = []
-    starts: list[int] = []
-    for index, word in enumerate(spoken):
+    for word in spoken:
         if word.speaker not in speakers:
             speakers.append(word.speaker)
-            starts.append(index)
 
     if suggestions:
         print(f"Names found: {', '.join(suggestions)}")
@@ -216,9 +231,9 @@ def ask_names(words: Sequence[Word], suggestions: Sequence[str]) -> list[str]:
         prompt = "Name (Enter to skip):"
 
     names: list[str] = []
-    for number, (speaker, start) in enumerate(zip(speakers, starts), 1):
-        quote = _opening(spoken, start, speaker)
-        print(f'Speaker {number}, {_timestamp(spoken[start].start)}: "{quote}"')
+    for number, speaker in enumerate(speakers, 1):
+        stretch = _best_stretch(spoken, speaker)
+        print(f'Speaker {number}, {format_timestamp(stretch[0].start)}: "{_quote(stretch)}"')
         while True:
             print(prompt)
             try:
