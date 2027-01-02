@@ -226,6 +226,10 @@ def ask_names(words: Sequence[Word], suggestions: Sequence[str]) -> list[str]:
             except EOFError:
                 names.extend([""] * (len(speakers) - len(names)))
                 return names
+            except KeyboardInterrupt:
+                print("Remaining names skipped.")
+                names.extend([""] * (len(speakers) - len(names)))
+                return names
             stripped = answer.strip()
             if not stripped:
                 names.append("")

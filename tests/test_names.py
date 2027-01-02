@@ -172,8 +172,52 @@ def test_ask_names_blank_retries_number_and_trims(monkeypatch, capsys):
     assert out.count("Name (1 = Anna, 2 = Ben, Enter to skip):") == 4
 
 
-def test_ask_names_eof_gives_remaining_speakers_empty_names(monkeypatch):
+def test_ask_names_eof_gives_remaining_speakers_empty_names(monkeypatch, capsys):
     words = [Word(0, 1, "hi", "A"), Word(1, 2, "yo", "B"), Word(2, 3, "hey", "C")]
     calls = _inputs(monkeypatch, ["Anna"])
     assert ask_names(words, ["Anna"]) == ["Anna", "", ""]
     assert len(calls) == 2
+    assert "Remaining names skipped." not in capsys.readouterr().out
+
+
+def test_ask_names_keyboard_interrupt_keeps_given_names_and_skips_the_rest(monkeypatch, capsys):
+    words = [Word(0, 1, "hi", "A"), Word(1, 2, "yo", "B"), Word(2, 3, "hey", "C")]
+    calls = []
+
+    def fake_input():
+        calls.append(None)
+        if len(calls) == 1:
+            return "Anna"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    assert ask_names(words, ["Anna"]) == ["Anna", "", ""]
+    out = capsys.readouterr().out
+    assert out.endswith("Remaining names skipped.\n")
+    assert len(calls) == 2
+
+
+def test_ask_names_keyboard_interrupt_on_first_speaker(monkeypatch, capsys):
+    words = [Word(0, 1, "hi", "A"), Word(1, 2, "yo", "B")]
+
+    def fake_input():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    assert ask_names(words, []) == ["", ""]
+    assert "Remaining names skipped." in capsys.readouterr().out
+
+
+def test_ask_names_keyboard_interrupt_after_invalid_answer(monkeypatch, capsys):
+    words = [Word(0, 1, "hi", "A"), Word(1, 2, "yo", "B")]
+    calls = []
+
+    def fake_input():
+        calls.append(None)
+        if len(calls) == 1:
+            return "9"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    assert ask_names(words, ["Anna"]) == ["", ""]
+    assert "Remaining names skipped." in capsys.readouterr().out
