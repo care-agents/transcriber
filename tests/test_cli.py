@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -328,6 +329,155 @@ def test_tty_names_use_suggestions_with_empty_local_details(monkeypatch, tmp_pat
     assert seen["ask"][0] == [Word(0, 1, "hello", "A")]
     assert seen["ask"][1] == ["Someone"]
     assert "**Zed**" in output.read_text(encoding="utf-8")
+
+
+def test_output_folder_missing_stops_before_loading(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    log, _ = _wire(monkeypatch)
+    missing = tmp_path / "no" / "such"
+    args = cli.build_parser().parse_args(
+        ["talk.mp4", "--model", "m.bin", "-o", str(missing / "out.md")]
+    )
+
+    with pytest.raises(TranscriberError, match=re.escape(str(missing))):
+        cli.run(args)
+
+    assert "load" not in log
+    assert not (tmp_path / "no").exists()
+
+
+def test_output_folder_path_is_a_file_stops_before_loading(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    log, _ = _wire(monkeypatch)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a folder", encoding="utf-8")
+    args = cli.build_parser().parse_args(
+        ["talk.mp4", "--model", "m.bin", "-o", str(blocker / "out.md")]
+    )
+
+    with pytest.raises(TranscriberError, match=re.escape(str(blocker))):
+        cli.run(args)
+
+    assert "load" not in log
+
+
+def test_output_is_a_folder_stops_before_loading(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    log, _ = _wire(monkeypatch)
+    folder = tmp_path / "out.md"
+    folder.mkdir()
+    args = cli.build_parser().parse_args(["talk.mp4", "--model", "m.bin", "-o", str(folder)])
+
+    with pytest.raises(TranscriberError, match=re.escape(str(folder))):
+        cli.run(args)
+
+    assert "load" not in log
+    assert folder.is_dir()
+
+
+def test_bad_output_stops_before_youtube_fetch(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _wire(monkeypatch)
+    calls = []
+    monkeypatch.setattr(cli.youtube, "fetch", lambda link, folder, automatic: calls.append(link))
+    missing = tmp_path / "no"
+    args = cli.build_parser().parse_args(
+        ["https://youtu.be/dQw4w9WgXcQ", "--model", "m.bin", "-o", str(missing / "out.md")]
+    )
+
+    with pytest.raises(TranscriberError, match=re.escape(str(missing))):
+        cli.run(args)
+
+    assert calls == []
+
+
+def test_explicit_output_is_not_shortened(monkeypatch, tmp_path):
+    _wire(monkeypatch)
+    output = tmp_path / ("a" * 251 + ".md")
+
+    assert main(["talk.mp4", "--model", "m.bin", "-o", str(output)]) == 0
+
+    assert output.read_text(encoding="utf-8").startswith("# talk\n\n")
+
+
+def test_long_title_shortens_default_name(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    _wire(monkeypatch, words=[Word(0, 1, "hi", "A")])
+    title = "안" * 100
+
+    assert main(["talk.mp4", "--model", "m.bin", "--title", title]) == 0
+
+    expected = tmp_path / ("안" * 83 + ".md")
+    text = expected.read_text(encoding="utf-8")
+    assert text.startswith(f"# {title}\n")
+    assert capsys.readouterr().out.strip() == str(expected)
+
+
+def test_stem_of_250_bytes_is_kept(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _wire(monkeypatch)
+
+    assert main(["talk.mp4", "--model", "m.bin", "--title", "a" * 250]) == 0
+
+    assert (tmp_path / ("a" * 250 + ".md")).exists()
+
+
+def test_cut_drops_trailing_spaces(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _wire(monkeypatch)
+    title = "a" * 247 + " 안"
+
+    assert main(["talk.mp4", "--model", "m.bin", "--title", title]) == 0
+
+    assert (tmp_path / ("a" * 247 + ".md")).exists()
+
+
+def test_name_that_fits_is_unchanged(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _wire(monkeypatch)
+
+    assert main(["talk.mp4", "--model", "m.bin", "--title", "a" * 249 + " "]) == 0
+
+    assert (tmp_path / ("a" * 249 + " .md")).exists()
+
+
+def test_existing_shortened_default_name_stops(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    log, _ = _wire(monkeypatch)
+    (tmp_path / ("안" * 83 + ".md")).write_text("old", encoding="utf-8")
+    args = cli.build_parser().parse_args(["talk.mp4", "--model", "m.bin", "--title", "안" * 100])
+
+    with pytest.raises(TranscriberError, match="already exists"):
+        cli.run(args)
+
+    assert "load" not in log
+
+
+def test_keep_video_uses_shortened_name(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    log, _ = _wire(monkeypatch)
+    title = "안" * 100
+
+    def fetch(link, folder, automatic):
+        video_path = folder / "abc.mp4"
+        video_path.write_bytes(b"video")
+        return Video(
+            link=link,
+            title=title,
+            channel="",
+            description="",
+            path=video_path,
+            captions=(Word(0, 1, "hi"),),
+        )
+
+    monkeypatch.setattr(cli.youtube, "fetch", fetch)
+
+    assert main(["https://youtu.be/dQw4w9WgXcQ", "--keep-video"]) == 0
+
+    short = "안" * 83
+    assert (tmp_path / (short + ".mp4")).read_bytes() == b"video"
+    assert (tmp_path / (short + ".md")).exists()
+    assert log["load"] == tmp_path / (short + ".mp4")
 
 
 def test_tty_names_suggest_from_video_details(monkeypatch, tmp_path):
