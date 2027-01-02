@@ -1,5 +1,11 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
 from transcriber import cli
 from transcriber.cli import main
+from transcriber.types import SAMPLE_RATE, Audio, TranscriberError, Turn, Video, Word
 
 
 def test_check_all_found(monkeypatch, capsys):
@@ -49,3 +55,310 @@ def test_check_only_asks_for_specs(monkeypatch, capsys):
     monkeypatch.setattr(cli.importlib.util, "find_spec", find_spec)
     assert cli.check() is None
     assert asked == ["yt_dlp", "pyannote.audio"]
+
+
+def _wire(monkeypatch, words=None, turns=None):
+    audio = Audio(b"\0\0" * SAMPLE_RATE)
+    if words is None:
+        words = [Word(0, 1, "hello", "A")]
+    if turns is None:
+        turns = [Turn(0, 1, "A")]
+    log = {}
+
+    def load_file(path):
+        log["load"] = path
+        return audio
+
+    def recognise(audio_arg, model):
+        log["recognise"] = (audio_arg, model)
+        return list(words)
+
+    def find_turns(audio_arg):
+        log["find_turns"] = audio_arg
+        return list(turns)
+
+    def assign_speakers(given_words, given_turns):
+        log["assign_speakers"] = (list(given_words), list(given_turns))
+        return [Word(word.start, word.end, word.text, word.speaker or "A") for word in given_words]
+
+    monkeypatch.setattr(cli.media, "load_file", load_file)
+    monkeypatch.setattr(cli.speech, "recognise", recognise)
+    monkeypatch.setattr(cli.speakers, "find_turns", find_turns)
+    monkeypatch.setattr(cli.speakers, "assign_speakers", assign_speakers)
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    return log, audio
+
+
+def test_local_transcription_writes_markdown(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    log, audio = _wire(monkeypatch, words=[Word(0, 1, "hi", "A")])
+
+    assert main(["folder/My: Talk?.mp4", "--model", "m.bin", "--names", "Anna, Ben"]) == 0
+
+    output = tmp_path / "My- Talk-.md"
+    assert output.read_text(encoding="utf-8") == (
+        "# My: Talk?\n\nSource: My: Talk?.mp4\n\n**Anna** [0:00]\n\nhi\n"
+    )
+    assert capsys.readouterr().out.strip() == str(output)
+    assert log["load"] == Path("folder/My: Talk?.mp4")
+    assert log["recognise"] == (audio, Path("m.bin"))
+    assert log["find_turns"] == audio
+    assert log["assign_speakers"][0] == [Word(0, 1, "hi", "A")]
+
+
+def test_title_and_environment_model(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRANSCRIBER_MODEL", "env-model.bin")
+    log, _ = _wire(monkeypatch)
+    output = tmp_path / "out.md"
+
+    assert main(["talk.mp4", "--title", "Given", "-o", str(output)]) == 0
+
+    assert log["recognise"][1] == Path("env-model.bin")
+    assert output.read_text(encoding="utf-8").startswith("# Given\n\n")
+
+
+def test_command_line_model_beats_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRANSCRIBER_MODEL", "env-model.bin")
+    log, _ = _wire(monkeypatch)
+    output = tmp_path / "out.md"
+
+    assert main(["talk.mp4", "--model", "cli.bin", "-o", str(output)]) == 0
+
+    assert log["recognise"][1] == Path("cli.bin")
+
+
+def test_missing_model_error(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("TRANSCRIBER_MODEL", raising=False)
+    log, _ = _wire(monkeypatch)
+
+    assert main(["talk.mp4", "-o", str(tmp_path / "out.md")]) == 1
+
+    assert "--model" in capsys.readouterr().err
+    assert "recognise" not in log
+
+
+def test_existing_default_output_stops_before_recognition(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "talk.md").write_text("old", encoding="utf-8")
+    log, _ = _wire(monkeypatch)
+    args = cli.build_parser().parse_args(["talk.mp4", "--model", "m.bin"])
+
+    with pytest.raises(TranscriberError, match="--output"):
+        cli.run(args)
+
+    assert "load" not in log
+    assert "recognise" not in log
+
+
+def test_explicit_output_may_overwrite(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "out.md"
+    output.write_text("old", encoding="utf-8")
+    _wire(monkeypatch)
+
+    assert main(["talk.mp4", "--model", "m.bin", "--output", str(output)]) == 0
+
+    assert output.read_text(encoding="utf-8").startswith("# talk\n\n")
+
+
+def test_no_speech_error(monkeypatch, tmp_path):
+    _wire(monkeypatch, words=[])
+    args = cli.build_parser().parse_args(["talk.mp4", "--model", "m.bin"])
+
+    with pytest.raises(TranscriberError, match="no speech"):
+        cli.run(args)
+
+
+def test_youtube_captions_work_without_model_and_clean_up(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TRANSCRIBER_MODEL", raising=False)
+    log, _ = _wire(monkeypatch)
+    video = Video(
+        link="https://youtu.be/dQw4w9WgXcQ",
+        title="Talk",
+        channel="Chan",
+        description="Desc",
+        path=Path("/nowhere/v.mp4"),
+        captions=(Word(0, 1, "captioned"),),
+    )
+    calls = []
+
+    def fetch(link, folder, automatic):
+        calls.append((link, folder, automatic))
+        assert folder.is_dir()
+        return video
+
+    monkeypatch.setattr(cli.youtube, "fetch", fetch)
+
+    assert main(["https://youtu.be/dQw4w9WgXcQ", "--auto-captions"]) == 0
+
+    assert len(calls) == 1
+    link, folder, automatic = calls[0]
+    assert (link, automatic) == ("https://youtu.be/dQw4w9WgXcQ", True)
+    assert isinstance(folder, Path)
+    assert not folder.exists()
+    assert "recognise" not in log
+    output = tmp_path / "Talk.md"
+    text = output.read_text(encoding="utf-8")
+    assert "Source: https://youtu.be/dQw4w9WgXcQ" in text
+    assert "captioned" in text
+    assert capsys.readouterr().out.strip() == str(output)
+
+
+def test_youtube_removes_temporary_folder_after_error(monkeypatch, tmp_path):
+    monkeypatch.delenv("TRANSCRIBER_MODEL", raising=False)
+    _wire(monkeypatch)
+    folders = []
+
+    def fetch(link, folder, automatic):
+        folders.append(folder)
+        return Video(
+            link=link,
+            title="Talk",
+            channel="",
+            description="",
+            path=folder / "v.mp4",
+            captions=None,
+        )
+
+    monkeypatch.setattr(cli.youtube, "fetch", fetch)
+    args = cli.build_parser().parse_args(
+        ["https://youtu.be/dQw4w9WgXcQ", "--model", "m.bin", "-o", str(tmp_path / "out.md")]
+    )
+
+    def fail(audio, model):
+        raise TranscriberError("boom")
+
+    monkeypatch.setattr(cli.speech, "recognise", fail)
+
+    with pytest.raises(TranscriberError, match="boom"):
+        cli.run(args)
+
+    assert len(folders) == 1
+    assert not folders[0].exists()
+
+
+def test_keep_video_moves_downloaded_mp4(monkeypatch, tmp_path):
+    log, _ = _wire(monkeypatch)
+    folders = []
+
+    def fetch(link, folder, automatic):
+        folders.append(folder)
+        video_path = folder / "abc.mp4"
+        video_path.write_bytes(b"video")
+        return Video(
+            link=link,
+            title="Talk",
+            channel="",
+            description="",
+            path=video_path,
+            captions=(Word(0, 1, "hi"),),
+        )
+
+    monkeypatch.setattr(cli.youtube, "fetch", fetch)
+    output = tmp_path / "result.md"
+
+    assert main(["https://youtu.be/dQw4w9WgXcQ", "--keep-video", "-o", str(output)]) == 0
+
+    kept = tmp_path / "result.mp4"
+    assert kept.read_bytes() == b"video"
+    assert log["load"] == kept
+    assert not folders[0].exists()
+
+
+def test_keep_video_never_overwrites(monkeypatch, tmp_path):
+    log, _ = _wire(monkeypatch)
+
+    def fetch(link, folder, automatic):
+        video_path = folder / "abc.mp4"
+        video_path.write_bytes(b"new")
+        return Video(
+            link=link,
+            title="Talk",
+            channel="",
+            description="",
+            path=video_path,
+            captions=(Word(0, 1, "hi"),),
+        )
+
+    monkeypatch.setattr(cli.youtube, "fetch", fetch)
+    existing = tmp_path / "result.mp4"
+    existing.write_bytes(b"old")
+    args = cli.build_parser().parse_args(
+        ["https://youtu.be/dQw4w9WgXcQ", "--keep-video", "-o", str(tmp_path / "result.md")]
+    )
+
+    with pytest.raises(TranscriberError, match="exists"):
+        cli.run(args)
+
+    assert existing.read_bytes() == b"old"
+    assert "load" not in log
+
+
+def test_keep_video_is_ignored_for_local_files(monkeypatch, tmp_path):
+    log, _ = _wire(monkeypatch)
+    output = tmp_path / "out.md"
+
+    assert main(["talk.mp4", "--keep-video", "--model", "m.bin", "-o", str(output)]) == 0
+
+    assert not (tmp_path / "out.mp4").exists()
+    assert log["load"] == Path("talk.mp4")
+
+
+def test_tty_names_use_suggestions_with_empty_local_details(monkeypatch, tmp_path):
+    _wire(monkeypatch)
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    seen = {}
+
+    def suggest_names(title, channel, description):
+        seen["suggest"] = (title, channel, description)
+        return ["Someone"]
+
+    def ask_names(words, suggestions):
+        seen["ask"] = (list(words), list(suggestions))
+        return ["Zed"]
+
+    monkeypatch.setattr(cli.names, "suggest_names", suggest_names)
+    monkeypatch.setattr(cli.names, "ask_names", ask_names)
+    output = tmp_path / "out.md"
+
+    assert main(["talk.mp4", "--model", "m.bin", "-o", str(output)]) == 0
+
+    assert seen["suggest"] == ("talk", "", "")
+    assert seen["ask"][0] == [Word(0, 1, "hello", "A")]
+    assert seen["ask"][1] == ["Someone"]
+    assert "**Zed**" in output.read_text(encoding="utf-8")
+
+
+def test_tty_names_suggest_from_video_details(monkeypatch, tmp_path):
+    _wire(monkeypatch)
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    seen = {}
+
+    def suggest_names(title, channel, description):
+        seen["suggest"] = (title, channel, description)
+        return []
+
+    def ask_names(words, suggestions):
+        seen["ask"] = list(suggestions)
+        return []
+
+    monkeypatch.setattr(cli.names, "suggest_names", suggest_names)
+    monkeypatch.setattr(cli.names, "ask_names", ask_names)
+
+    def fetch(link, folder, automatic):
+        return Video(
+            link=link,
+            title="Talk",
+            channel="Chan",
+            description="Desc",
+            path=folder / "v.mp4",
+            captions=(Word(0, 1, "hi"),),
+        )
+
+    monkeypatch.setattr(cli.youtube, "fetch", fetch)
+    output = tmp_path / "out.md"
+
+    assert main(["https://youtu.be/dQw4w9WgXcQ", "-o", str(output)]) == 0
+
+    assert seen == {"suggest": ("Talk", "Chan", "Desc"), "ask": []}

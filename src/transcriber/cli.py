@@ -2,12 +2,16 @@
 
 import argparse
 import importlib.util
+import os
+import re
 import shutil
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-from .types import TranscriberError
+from . import markdown, media, names, paragraphs, speakers, speech, youtube
+from .types import TranscriberError, Transcript, Video
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -53,12 +57,85 @@ def check() -> None:
             print(f"{name}: missing ({purpose})")
 
 
+def _safe_name(title: str) -> str:
+    return re.sub(r'[<>:"/\\|?*]', "-", title)
+
+
+def _process(
+    args: argparse.Namespace,
+    path: Path,
+    video: Video | None,
+    source: str,
+    downloaded: bool,
+) -> None:
+    title = args.title or (video.title if video is not None else "") or path.stem
+
+    if args.output is not None:
+        output = args.output
+    else:
+        output = Path.cwd() / f"{_safe_name(title)}.md"
+        if output.exists():
+            raise TranscriberError(
+                f"{output.name} already exists; use --output to choose another name"
+            )
+
+    if args.keep_video and downloaded:
+        kept = output.with_suffix(".mp4")
+        if kept.exists():
+            raise TranscriberError(f"{kept.name} already exists; refusing to overwrite it")
+        shutil.move(str(path), str(kept))
+        path = kept
+
+    audio = media.load_file(path)
+    if video is not None and video.captions is not None:
+        words = list(video.captions)
+    else:
+        model = args.model
+        if model is None:
+            environment = os.environ.get("TRANSCRIBER_MODEL")
+            if environment:
+                model = Path(environment)
+        if model is None:
+            raise TranscriberError("speech recognition needs --model or TRANSCRIBER_MODEL")
+        words = speech.recognise(audio, model)
+
+    if not words:
+        raise TranscriberError("no speech found")
+
+    turns = speakers.find_turns(audio)
+    words = speakers.assign_speakers(words, turns)
+
+    if args.names is not None:
+        speaker_names = args.names.split(",")
+    elif sys.stdin.isatty():
+        channel = video.channel if video is not None else ""
+        description = video.description if video is not None else ""
+        suggestions = names.suggest_names(title, channel, description)
+        speaker_names = names.ask_names(words, suggestions)
+    else:
+        speaker_names = []
+    words = names.name_speakers(words, speaker_names)
+
+    built = paragraphs.build_paragraphs(words)
+    transcript = Transcript(title=title, source=source, paragraphs=tuple(built))
+    rendered = markdown.render(transcript)
+    output.write_text(rendered, encoding="utf-8")
+    print(output)
+
+
 def run(args: argparse.Namespace) -> None:
     """Transcribe the source, or show the setup check."""
     if args.check:
         check()
         return
-    raise TranscriberError("not built yet (issues 16 and 17)")
+    if youtube.video_id(args.source) is not None:
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            video = youtube.fetch(args.source, folder, args.auto_captions)
+            _process(args, video.path, video, args.source, downloaded=True)
+    else:
+        path = Path(args.source)
+        _process(args, path, None, path.name, downloaded=False)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
