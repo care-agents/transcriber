@@ -58,7 +58,7 @@ def test_check_only_asks_for_specs(monkeypatch, capsys):
     assert asked == ["yt_dlp", "pyannote.audio"]
 
 
-def _wire(monkeypatch, words=None, turns=None):
+def _wire(monkeypatch, words=None, turns=None, pyannote=True):
     audio = Audio(b"\0\0" * SAMPLE_RATE)
     if words is None:
         words = [Word(0, 1, "hello", "A")]
@@ -87,6 +87,8 @@ def _wire(monkeypatch, words=None, turns=None):
     monkeypatch.setattr(cli.speakers, "find_turns", find_turns)
     monkeypatch.setattr(cli.speakers, "assign_speakers", assign_speakers)
     monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    if pyannote:
+        monkeypatch.setattr(cli, "_has_module", lambda name: True)
     return log, audio
 
 
@@ -512,3 +514,73 @@ def test_tty_names_suggest_from_video_details(monkeypatch, tmp_path):
     assert main(["https://youtu.be/dQw4w9WgXcQ", "-o", str(output)]) == 0
 
     assert seen == {"suggest": ("Talk", "Chan", "Desc"), "ask": []}
+
+
+def test_missing_pyannote_stops_before_fetch_and_load(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        cli.importlib.util, "find_spec", lambda name: None if name == "pyannote.audio" else object()
+    )
+    log, _ = _wire(monkeypatch, pyannote=False)
+    fetched = []
+    monkeypatch.setattr(cli.youtube, "fetch", lambda link, folder, automatic: fetched.append(link))
+
+    with pytest.raises(TranscriberError, match=re.escape("pip install pyannote.audio")):
+        cli.run(
+            cli.build_parser().parse_args(
+                ["https://youtu.be/dQw4w9WgXcQ", "-o", str(tmp_path / "out.md")]
+            )
+        )
+
+    assert fetched == []
+    assert log == {}
+    assert not (tmp_path / "out.md").exists()
+
+
+def test_missing_pyannote_stops_local_file_before_load(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        cli.importlib.util, "find_spec", lambda name: None if name == "pyannote.audio" else object()
+    )
+    log, _ = _wire(monkeypatch, pyannote=False)
+
+    assert main(["talk.mp4", "--model", "m.bin", "-o", str(tmp_path / "out.md")]) == 1
+
+    assert log == {}
+    assert not (tmp_path / "out.md").exists()
+
+
+def test_missing_pyannote_message_how_to_install(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli.importlib.util, "find_spec", lambda name: None)
+    args = cli.build_parser().parse_args(["talk.mp4", "-o", str(tmp_path / "out.md")])
+
+    with pytest.raises(TranscriberError, match="pip install pyannote\\.audio"):
+        cli.run(args)
+
+    assert main(["talk.mp4", "-o", str(tmp_path / "out.md")]) == 1
+    assert "pip install pyannote.audio" in capsys.readouterr().err
+
+
+def test_check_works_without_pyannote(monkeypatch, capsys):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(cli.importlib.util, "find_spec", lambda name: None)
+
+    assert main(["--check"]) == 0
+
+    out = capsys.readouterr().out
+    assert "pyannote.audio: missing" in out
+
+
+def test_keyboard_interrupt_stops_cleanly(monkeypatch, tmp_path, capsys):
+    _wire(monkeypatch)
+
+    def load_file(path):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.media, "load_file", load_file)
+    output = tmp_path / "out.md"
+
+    assert main(["talk.mp4", "--model", "m.bin", "-o", str(output)]) == 130
+
+    err = capsys.readouterr().err
+    assert err == "transcribe: stopped\n"
+    assert "Traceback" not in err
+    assert not output.exists()
